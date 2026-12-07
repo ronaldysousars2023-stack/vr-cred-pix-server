@@ -19,6 +19,8 @@ with that env token. This server never logs the token, the qr_code or
 any full payment payload, only payment ids and statuses.
 
 Endpoints:
+    GET  /                 -> pagina de status (HTML): servidor online; este
+                             endereco NAO e o site, e so o servidor Pix.
     GET  /health          -> {"status": "ok"}
     POST /api/pix         -> {payment_id, status, qr_code, qr_code_base64, ticket_url}
                              body: {"documento": "<CPF ou CNPJ, 11 ou 14 digitos>", "email": "opcional"}
@@ -51,7 +53,25 @@ GET_HELPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "get_payme
 # any origin while developing. Tighten it before going live.
 ALLOWED_ORIGINS = ["*"]
 
-# In-memory record of created payments: id -> {documento, status, ...}
+# Pagina simples na raiz: abrir a URL do servidor no navegador nao pode
+# parecer erro. Isso aqui NAO e o site da VR CRED, e so o servidor Pix.
+# O site abre pelo cartao no Muse; este endereco so responde a API.
+ROOT_HTML = """<!DOCTYPE html>
+<html lang="pt-BR"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VR CRED - Servidor Pix online</title>
+<style>body{margin:0;background:#050b18;color:#eaf2ff;font-family:Arial,sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:24px;box-sizing:border-box}.card{max-width:520px;text-align:center}h1{font-size:26px;margin:0 0 8px}.ok{display:inline-block;background:#16a34a;color:#fff;border-radius:999px;padding:6px 14px;font-size:14px;margin-bottom:16px}p{color:#b9c8e8;line-height:1.6;font-size:16px}code{background:#0e1a33;border:1px solid #1e3a66;border-radius:6px;padding:2px 8px;font-size:14px}a{color:#7cc4ff}</style>
+</head><body><div class="card">
+<span class="ok">&#9679; online</span>
+<h1>VR CRED &mdash; Servidor Pix</h1>
+<p>Este servidor est&aacute; no ar e pronto para gerar o QR Code Pix de
+<strong>R$ 67,00</strong> quando o cliente clica em <strong>Consultar</strong>
+no site da VR CRED.</p>
+<p>Este endere&ccedil;o <strong>n&atilde;o &eacute; o site</strong> &mdash;
+&eacute; s&oacute; o servidor de pagamento. O site abre pelo cart&atilde;o
+no Muse.</p>
+<p>Status: <code><a href="/health">/health</a></code></p>
+</div></body></html>"""
 # Never store a qr_code here beyond what is returned to the client once.
 PAYMENTS = {}
 PAYMENTS_LOCK = threading.Lock()
@@ -173,6 +193,15 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_html(self, code, html):
+        body = html.encode()
+        self.send_response(code)
+        self._cors_headers()
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_OPTIONS(self):
         self.send_response(204)
         self._cors_headers()
@@ -181,6 +210,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlparse(self.path).path
+        if path in ("/", ""):
+            self._send_html(200, ROOT_HTML)
+            return
         if path == "/health":
             self._send_json(200, {"status": "ok"})
             return
