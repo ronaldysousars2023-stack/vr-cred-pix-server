@@ -31,12 +31,24 @@ BASE_URL = "https://apiv3.directd.com.br"
 
 # Produto: (chave, endpoint, preco_R$, param_doc, obrigatorio, endpoint_verificado)
 # param_doc: "CPF" | "CNPJ" | "DOC" (CPF p/ 11 digitos, CNPJ p/ 14 digitos)
+# Caminho 2 (2026-12-10, decisao do Ronaldy): o Dossie QUOD Completo
+# e a UNICA fonte de score, protestos, processos e negativacoes. Os
+# produtos Score (R$ 1,98), Protestos Basica (R$ 2,95) e Processos
+# Simplificada (R$ 1,50) sairam das listas porque o Dossie ja retorna
+# tudo isso (confirmado na documentacao OpenAPI v3 do endpoint
+# GET /api/DossieCreditoCompleto): score em
+# entidadeFisica.scoreEntidade.entidadeFisica.score (PF) e
+# entidadeJuridica.scoreEntidades.entidadeJuridica.score (PJ);
+# protestos em pendenciaFinanceira.protestos; processos em
+# pendenciaFinanceira.acoesJudiciais +
+# recuperacoesJudiciaisFalencia; negativacoes em
+# pendenciaFinanceira.negativacoes. Ver build_report: o score vem do
+# Dossie, com fallback para scr.score; protestos e processos tambem
+# sao lidos do Dossie. PF total R$ 12,41; PJ total R$ 17,79
+# (R$ 16,49 se a Transparencia PJ falhar, pois ela e opcional).
 PF_PRODUCTS = [
     ("cadastro_pf", "/api/CadastroPessoaFisica", 0.16, "CPF", True, True),
-    ("score", "/api/Score", 1.98, "DOC", True, True),
     ("scr", "/api/SCRBacenDetalhada", 4.90, "DOC", True, True),
-    ("protestos", "/api/ProtestosBasica", 2.95, "DOC", True, True),
-    ("processos", "/api/ProcessosJudiciaisSimplificada", 1.50, "DOC", True, True),
     ("pep", "/api/PessoaExpostaPoliticamente", 0.36, "CPF", True, True),
     ("dossie_quod", "/api/DossieCreditoCompleto", 6.99, "DOC", True, True),
 ]
@@ -45,10 +57,7 @@ PJ_PRODUCTS = [
     ("cadastro_pj", "/api/CadastroPessoaJuridicaPlus", 0.36, "CNPJ", True, True),
     ("qsa", "/api/ReceitaPJParticipacaoSocietaria", 2.80, "CNPJ", True, True),
     ("beneficiario", "/api/BeneficiarioFinal", 1.44, "DOC", True, True),
-    ("score", "/api/Score", 1.98, "DOC", True, True),
     ("scr", "/api/SCRBacenDetalhada", 4.90, "DOC", True, True),
-    ("protestos", "/api/ProtestosBasica", 2.95, "DOC", True, True),
-    ("processos", "/api/ProcessosJudiciaisSimplificada", 1.50, "DOC", True, True),
     # Endpoint NAO verificado em docs publicas nem no painel (o painel
     # mostra o preco R$ 1,30 mas bloqueia o teste sem saldo). Melhor
     # esforco: se falhar (ex.: 404), a consulta continua sem ele.
@@ -56,11 +65,6 @@ PJ_PRODUCTS = [
      1.30, "CNPJ", False, False),
     ("dossie_quod", "/api/DossieCreditoCompleto", 6.99, "DOC", True, True),
 ]
-
-# Protestos: a Basica (R$ 2,95) e o padrao nas duas listas desde
-# 2026-12-09, por decisao do Ronaldy: ela retorna quantidade + valor
-# total + lista de titulos, enquanto a Resumida (R$ 1,51) nao retorna
-# valores e deixava protestoValor em 0 no relatorio.
 
 PRODUCTS_BY_TYPE = {"PF": PF_PRODUCTS, "PJ": PJ_PRODUCTS}
 
@@ -274,6 +278,151 @@ def _parse_negativacoes(raw):
     return 0, 0.0
 
 
+def _dossie_entidade(dossie, is_cnpj):
+    """Objeto entidadeFisica (PF) ou entidadeJuridica (PJ) do retorno
+    do Dossie QUOD Completo (run_consultation guarda results[chave] =
+    payload["retorno"], entao dentro de results["dossie_quod"] os
+    campos sao entidadeFisica/entidadeJuridica). Devolve {} se ausente."""
+    if not isinstance(dossie, dict):
+        return {}
+    key = "entidadeJuridica" if is_cnpj else "entidadeFisica"
+    ent = dossie.get(key)
+    return ent if isinstance(ent, dict) else {}
+
+
+def _dossie_score(dossie, is_cnpj):
+    """Score do Dossie QUOD (fonte principal no Caminho 2).
+    PF: entidadeFisica.scoreEntidade.entidadeFisica.score.
+    PJ: entidadeJuridica.scoreEntidades.entidadeJuridica.score
+    (note o plural "scoreEntidades" na PJ). Aceita ainda as variantes
+    planas scoreEntidade.score / scoreEntidades.score, caso o retorno
+    real venha mais simples que a documentacao OpenAPI. Devolve 0 se
+    o Dossie nao trouxer score."""
+    ent = _dossie_entidade(dossie, is_cnpj)
+    if not ent:
+        return 0
+    grupo = ent.get("scoreEntidades" if is_cnpj else "scoreEntidade")
+    if isinstance(grupo, dict):
+        sub = grupo.get("entidadeJuridica" if is_cnpj else "entidadeFisica")
+        if isinstance(sub, dict) and _int(sub.get("score")) > 0:
+            return _int(sub.get("score"))
+        if _int(grupo.get("score")) > 0:
+            return _int(grupo.get("score"))
+    return 0
+
+
+def _dossie_pendencia(dossie, is_cnpj):
+    """pendenciaFinanceira do Dossie: dentro da entidade (schema real
+    OpenAPI v3), com fallback para o nivel do retorno, por
+    compatibilidade com a leitura antiga (top-level)."""
+    ent = _dossie_entidade(dossie, is_cnpj)
+    pend = ent.get("pendenciaFinanceira") if isinstance(ent, dict) else None
+    if isinstance(pend, dict):
+        return pend
+    pend = dossie.get("pendenciaFinanceira") if isinstance(dossie, dict) \
+        else None
+    return pend if isinstance(pend, dict) else {}
+
+
+def _parse_dossie_protestos(pend_fin):
+    """Extrai (quantidade, valor_total) dos protestos do Dossie.
+    Cada ProtestoDCC tem cartorios[] (quantidadeProtestos e
+    valorProtestado por cartorio) e valorTotal. Quantidade = soma de
+    quantidadeProtestos de todos os cartorios; valor = soma de
+    valorTotal, com fallback para a soma de valorProtestado quando
+    valorTotal vier zerado/ausente. Sem detalhe por cartorio, conta
+    1 protesto por item do array (espelha o fallback antigo do
+    produto Protestos Basica)."""
+    if not isinstance(pend_fin, dict):
+        return 0, 0.0
+    lista = pend_fin.get("protestos")
+    if not isinstance(lista, list):
+        return 0, 0.0
+    qtd = 0
+    valor_total = 0.0
+    valor_cartorios = 0.0
+    for item in lista:
+        if not isinstance(item, dict):
+            continue
+        valor_total += _num(item.get("valorTotal"))
+        for cart in (item.get("cartorios") or []):
+            if not isinstance(cart, dict):
+                continue
+            qtd += _int(cart.get("quantidadeProtestos"))
+            valor_cartorios += _num(cart.get("valorProtestado"))
+    if qtd == 0 and lista:
+        qtd = len(lista)
+    valor = valor_total if valor_total > 0 else valor_cartorios
+    return qtd, round(valor, 2)
+
+
+def _norm_name(text):
+    """Normaliza um nome para comparar autor/parteAcusada com o
+    titular: minusculas, sem acentos, so letras/numeros/espacos."""
+    import unicodedata
+    txt = unicodedata.normalize("NFKD", _str(text))
+    txt = "".join(ch for ch in txt if not unicodedata.combining(ch))
+    txt = "".join(ch.lower() if ch.isalnum() else " " for ch in txt)
+    return " ".join(txt.split())
+
+
+def _acao_como_reu(acao, digits, razao_norm):
+    """Decide se uma AcaoJudicialDCC do Dossie tem o consultado como
+    reu. AMBIGUIDADE MAPEADA: o schema do Dossie NAO informa o polo
+    (autor/reu) explicitamente — so traz autorProcesso, parteAcusada
+    e documento, sem dizer de quem e o documento. Regra aplicada:
+    1. parteAcusada (normalizada) == nome do titular -> reu (forte).
+    2. autorProcesso (normalizado) == nome do titular -> autor, nao
+       reu (o consultado e quem processa).
+    3. Senao: documento == documento consultado -> conta como reu
+       (fraco: o registro e sobre o consultado e ha uma parte
+       acusada); o chamador deve sinalizar a aproximacao.
+    Retorna (is_reu, certo): `certo` e False no caso 3."""
+    if not isinstance(acao, dict):
+        return False, True
+    acusada = _norm_name(acao.get("parteAcusada"))
+    autor = _norm_name(acao.get("autorProcesso"))
+    if acusada and razao_norm and acusada == razao_norm:
+        return True, True
+    if autor and razao_norm and autor == razao_norm:
+        return False, True
+    doc = "".join(ch for ch in str(acao.get("documento") or "")
+                  if ch.isdigit())
+    if doc and doc == digits:
+        return True, False
+    return False, True
+
+
+def _parse_dossie_processos(pend_fin, digits, razao_norm):
+    """Extrai (total, valor_total, como_reu, reu_incerto) dos processos
+    do Dossie: acoesJudiciais[] + recuperacoesJudiciaisFalencia[]
+    (ambos arrays de AcaoJudicialDCC, cada item com valor,
+    autorProcesso, parteAcusada e documento). `reu_incerto` conta
+    quantos dos `como_reu` vieram do caso 3 de _acao_como_reu
+    (aproximacao por documento, sem confirmacao pelo nome)."""
+    total = 0
+    valor = 0.0
+    reu = 0
+    reu_incerto = 0
+    if not isinstance(pend_fin, dict):
+        return 0, 0.0, 0, 0
+    for chave in ("acoesJudiciais", "recuperacoesJudiciaisFalencia"):
+        lista = pend_fin.get(chave)
+        if not isinstance(lista, list):
+            continue
+        for item in lista:
+            if not isinstance(item, dict):
+                continue
+            total += 1
+            valor += _num(item.get("valor"))
+            is_reu, certo = _acao_como_reu(item, digits, razao_norm)
+            if is_reu:
+                reu += 1
+                if not certo:
+                    reu_incerto += 1
+    return total, round(valor, 2), reu, reu_incerto
+
+
 def _grade_from_score(score):
     for grade, low, high in SCORE_RANGES:
         if low <= score <= high:
@@ -390,7 +539,7 @@ def run_consultation(documento, token, fetcher=None, previous=None):
             meta = payload.get("metaDados") if isinstance(payload, dict) else None
             resultado = _str((meta or {}).get("resultado")).lower()
             resultado = resultado.replace("ã", "a").replace("õ", "o")
-            if key in ("scr", "protestos", "processos", "dossie", "pep") \
+            if key in ("scr", "protestos", "processos", "dossie_quod", "pep") \
                     and "nao encontrada" in resultado:
                 products_out[key] = {"status": "ok (sem registros)",
                                      "price": price}
@@ -421,8 +570,9 @@ def build_report(documento, results):
     com valores honestos (0 / vazio) e sao listados em `warnings`:
     - historico de consultas ao documento (a API nao devolve quem
       consultou o CPF/CNPJ antes): zeros + so a consulta atual.
-    - valor dos protestos: a Protestos Basica retorna quantidade e
-      valor total; se vier sem valor, o aviso fica em `warnings`.
+    - valor dos protestos: o Dossie QUOD retorna quantidade (soma de
+      quantidadeProtestos por cartorio) e valor total; se vier sem
+      valor, o aviso fica em `warnings`.
     - cheques sem fundo e recuperacao/falencia: o template fixa 0.
     """
     from datetime import datetime
@@ -433,11 +583,18 @@ def build_report(documento, results):
 
     score_r = results.get("score") or {}
     scr_r = results.get("scr") or {}
-    score = 0
-    if is_cnpj:
-        score = _int((score_r.get("pessoaJuridica") or {}).get("score"))
-    else:
-        score = _int((score_r.get("pessoaFisica") or {}).get("score"))
+    dossie_r = results.get("dossie_quod") or {}
+    # Caminho 2 (2026-12-10): o score vem do Dossie QUOD
+    # (entidadeFisica.scoreEntidade.entidadeFisica.score na PF e
+    # entidadeJuridica.scoreEntidades.entidadeJuridica.score na PJ).
+    score = _dossie_score(dossie_r, is_cnpj)
+    if score <= 0:
+        # Compatibilidade: produto Score (fora das listas desde o
+        # Caminho 2; mantido para resultados em cache de retries).
+        if is_cnpj:
+            score = _int((score_r.get("pessoaJuridica") or {}).get("score"))
+        else:
+            score = _int((score_r.get("pessoaFisica") or {}).get("score"))
     if score <= 0:
         score = _int(scr_r.get("score"))
     score = max(0, min(1000, score))
@@ -530,65 +687,42 @@ def build_report(documento, results):
     comp = (comp_lo + comp_hi) // 2
 
     # --- Bureau (Dossie QUOD) ---
-    dossie = results.get("dossie_quod") or {}
-    pend_fin = dossie.get("pendenciaFinanceira") or {}
+    # Caminho 2: pendenciaFinanceira vive dentro da entidade
+    # (entidadeFisica/entidadeJuridica), com fallback para o nivel do
+    # retorno. _parse_negativacoes segue igual: negativacoes e um
+    # array de NegativacaoDCC com campo valor.
+    dossie = dossie_r
+    pend_fin = _dossie_pendencia(dossie, is_cnpj)
     pend_qtd, pend_valor = _parse_negativacoes(pend_fin.get("negativacoes"))
     cheques = pend_fin.get("chequesSemFundo")
-    recup = pend_fin.get("recuperacoesJudiciaisFalencia")
-    if cheques or recup:
-        warnings.append("Dossie QUOD retornou cheques/recuperacao, mas o "
-                        "template atual fixa 0 nesses campos")
+    if cheques:
+        warnings.append("Dossie QUOD retornou cheques sem fundo, mas o "
+                        "template atual fixa 0 nesse campo")
 
-    # --- Protestos (Basica: quantidade + valor total + titulos) ---
-    # Nomes exatos dos campos da Basica nao documentados: tenta os
-    # provaveis e soma os valores dos titulos se nao houver total.
-    prot = results.get("protestos") or {}
-    lista_prot = None
-    for chave_lista in ("titulos", "documentos", "protestos"):
-        if isinstance(prot.get(chave_lista), list):
-            lista_prot = prot.get(chave_lista)
-            break
-    protesto_qtd = _int(
-        prot.get("quantidade"),
-        _int(prot.get("quantidadeProtestos"),
-             _int(prot.get("totalProtestos"),
-                  len(lista_prot) if lista_prot is not None else 0)))
-    if protesto_qtd == 0 and prot.get("constamProtestos"):
-        protesto_qtd = 1
-    protesto_valor = _num(
-        prot.get("valorTotal"),
-        _num(prot.get("valorTotalProtestos"),
-             _num(prot.get("valor"),
-                  _num(prot.get("valorTitulos"), 0.0))))
-    if protesto_valor == 0.0 and lista_prot:
-        protesto_valor = sum(
-            _num(item.get("valor"), _num(item.get("valorTitulo"), 0.0))
-            for item in lista_prot if isinstance(item, dict))
+    # --- Protestos (Dossie QUOD, Caminho 2) ---
+    # pendenciaFinanceira.protestos: array de ProtestoDCC, cada item
+    # com cartorios[] (quantidadeProtestos e valorProtestado por
+    # cartorio) e valorTotal.
+    protesto_qtd, protesto_valor = _parse_dossie_protestos(pend_fin)
     if protesto_qtd > 0 and protesto_valor == 0.0:
-        warnings.append("Protestos Basica nao retornou valor; confira os "
-                        "campos no primeiro teste real.")
+        warnings.append("Dossie QUOD nao retornou valor dos protestos; "
+                        "confira os campos no primeiro teste real.")
 
-    # --- Processos judiciais (Simplificada) ---
-    proc = results.get("processos") or {}
-    processos_list = proc.get("processos") or []
-    processos_total = _int(proc.get("totalProcessos"), len(processos_list))
-    processos_valor = 0.0
-    processos_reu = 0
-    for p in processos_list:
-        if not isinstance(p, dict):
-            continue
-        processos_valor += _num(p.get("valorAcao"))
-        for parte in (p.get("partes") or []):
-            if not isinstance(parte, dict):
-                continue
-            doc_parte = "".join(ch for ch in str(parte.get("documento") or "")
-                                if ch.isdigit())
-            polo = _str(parte.get("polo")).lower()
-            if doc_parte == digits and polo in (
-                    "passivo", "réu", "reu", "defendant", "requerido"):
-                processos_reu += 1
-                break
-    processos_valor = round(processos_valor, 2)
+    # --- Processos judiciais (Dossie QUOD, Caminho 2) ---
+    # pendenciaFinanceira.acoesJudiciais[] +
+    # recuperacoesJudiciaisFalencia[] (AcaoJudicialDCC: valor,
+    # autorProcesso, parteAcusada, documento). A contagem como reu e
+    # aproximada (ver _acao_como_reu): o Dossie nao informa o polo.
+    razao_norm = _norm_name(razao)
+    (processos_total, processos_valor, processos_reu,
+     processos_reu_incerto) = _parse_dossie_processos(
+        pend_fin, digits, razao_norm)
+    if processos_reu_incerto > 0:
+        warnings.append(
+            "Dossie QUOD nao informa o polo (autor/reu) dos processos; "
+            "a contagem como reu (%d de %d) e aproximada (base: "
+            "documento do consultado)."
+            % (processos_reu, processos_total))
 
     # --- PEP / Beneficiario / Transparencia (metadados) ---
     pep_r = results.get("pep") or {}
@@ -740,6 +874,7 @@ def build_report(documento, results):
         "processosTotal": processos_total,
         "processosValor": processos_valor,
         "processosComoReu": processos_reu,
+        "processosComoReuIncerto": processos_reu_incerto,
         "isPep": is_pep,
         "beneficiarioFinal": bene_nome,
         "sancionadoTransparencia": sancionado,
