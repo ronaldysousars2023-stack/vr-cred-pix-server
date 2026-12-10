@@ -8,3 +8,12 @@ services:
     envVars:
       - key: MERCADO_PAGO_ACCESS_TOKEN
         sync: false
+      # Token da Direct Data (Configuracoes > Perfil no painel). Secreto:
+      # nunca em codigo nem no GitHub. Sem ele, /api/report responde 503.
+      - key: DIRECTD_TOKEN
+        sync: false
+      # Liga/desliga os dados reais. Padrao "0" (desligado): o site serve
+      # dados simulados COM os rotulos "simulado/educacional". Virar para
+      # "1" SOMENTE depois de um teste real bem-sucedido.
+      - key: DIRECTD_ENABLED
+        value: "0"
