@@ -25,6 +25,19 @@ Endpoints:
     POST /api/pix         -> {payment_id, status, qr_code, qr_code_base64, ticket_url}
                              body: {"documento": "<CPF ou CNPJ, 11 ou 14 digitos>", "email": "opcional"}
     GET  /api/pix/<id>    -> {payment_id, status, status_detail} (live status check)
+    GET  /api/report/<payment_id>
+                          -> relatorio com DADOS REAIS da Direct Data, no
+                             mesmo formato que o site usa em render(d).
+                             So funciona com DIRECTD_ENABLED=1 e com o Pix
+                             APROVADO (o servidor confere no Mercado Pago
+                             antes de chamar a Direct Data). Dedupe por
+                             payment_id: a consulta real so e feita uma vez;
+                             retry reaproveita os produtos ja consultados.
+                             Com a flag desligada (padrao), responde 503 e
+                             o site continua no fluxo simulado.
+
+Direct Data: ver directd.py. O token vive so em DIRECTD_TOKEN (env
+secreto no Render); nunca em codigo, log ou GitHub.
 
 Run: python3 server.py   (port 8080 by default, override with PORT)
 """
@@ -38,6 +51,11 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
+
+try:
+    import directd
+except Exception:  # noqa: BLE001 - sem directd.py, o modo real fica off
+    directd = None
 
 PORT = int(os.environ.get("PORT", "8080"))
 AMOUNT = "1"
@@ -71,6 +89,7 @@ no site da VR CRED.</p>
 &eacute; s&oacute; o servidor de pagamento. O site abre pelo cart&atilde;o
 no Muse.</p>
 <p>Status: <code><a href="/health">/health</a></code></p>
+<p>Relat&oacute;rio com dados reais (Direct Data): <code>GET /api/report/&lt;payment_id&gt;</code> &mdash; s&oacute; depois do Pix aprovado e com <code>DIRECTD_ENABLED=1</code>. Com a flag desligada, o site continua no modo simulado.</p>
 </div></body></html>"""
 # Never store a qr_code here beyond what is returned to the client once.
 PAYMENTS = {}
@@ -168,6 +187,84 @@ def get_status(payment_id):
     }
 
 
+def build_real_report(payment_id):
+    """GET /api/report/<payment_id> -> (http_code, payload).
+
+    So gera o relatorio com dados reais da Direct Data quando:
+    1. directd.py existe e DIRECTD_ENABLED=1 (flag, padrao desligado);
+    2. o pagamento existe e esta APROVADO (conferido ao vivo no
+       Mercado Pago — nunca chama a Direct Data antes do Pix);
+    3. DIRECTD_TOKEN esta configurado (env secreto, nunca em log).
+
+    Dedupe: o relatorio gerado fica em PAYMENTS[payment_id]["report"] e
+    e devolvido sem nova chamada. Se uma tentativa falhar no meio, os
+    produtos ja consultados com sucesso ficam em
+    ["directd_partial"]["results"] e o retry so chama os que faltam
+    (nao cobra duas vezes pelo mesmo produto).
+    """
+    if directd is None or not directd.is_enabled():
+        return 503, {"error": "real data disabled", "simulated": True,
+                     "detail": "DIRECTD_ENABLED=1 e DIRECTD_TOKEN sao "
+                               "necessarios para dados reais"}
+    with PAYMENTS_LOCK:
+        entry = PAYMENTS.get(payment_id)
+    if not entry:
+        return 404, {"error": "payment not found"}
+    if entry.get("report"):
+        return 200, entry["report"]
+    try:
+        status = get_status(payment_id)
+    except Exception as exc:
+        return 502, {"error": "status check failed",
+                     "detail": str(exc)[:200]}
+    if str(status.get("status", "")).lower() != "approved":
+        return 402, {"error": "payment not approved",
+                     "status": status.get("status")}
+    documento = entry.get("documento", "")
+    try:
+        token = directd.get_token()
+    except directd.DirectDError as exc:
+        return 503, {"error": str(exc)}
+    previous = (entry.get("directd_partial") or {}).get("results") or {}
+    try:
+        result = directd.run_consultation(documento, token, previous=previous)
+    except Exception as exc:
+        return 502, {"error": "direct data failed",
+                     "detail": str(exc)[:200]}
+    # Guarda o parcial para retry sem cobrar de novo os produtos ok.
+    with PAYMENTS_LOCK:
+        PAYMENTS[payment_id]["directd_partial"] = {
+            "results": result.get("results", {}),
+            "errors": result.get("errors", []),
+        }
+    if not result.get("ok"):
+        # Log so ids e nomes de produtos; nunca token ou payload.
+        sys.stderr.write("directd failed payment_id=%s errors=%s "
+                         "cost_so_far=%.2f\n"
+                         % (payment_id, ",".join(result.get("errors", [])),
+                            result.get("total_cost", 0.0)))
+        return 502, {"error": "direct data consultation failed",
+                     "failed_products": result.get("errors", []),
+                     "products": result.get("products", {}),
+                     "total_cost_so_far": result.get("total_cost", 0.0)}
+    data = directd.build_report(documento, result["results"])
+    payload = {
+        "real": True,
+        "payment_id": payment_id,
+        "documento": documento,
+        "tipo": result["tipo"],
+        "products": result["products"],
+        "total_cost": result["total_cost"],
+        "warnings": data.get("warnings", []),
+        "data": data,
+    }
+    with PAYMENTS_LOCK:
+        PAYMENTS[payment_id]["report"] = payload
+    sys.stderr.write("directd ok payment_id=%s tipo=%s cost=%.2f\n"
+                     % (payment_id, result["tipo"], result["total_cost"]))
+    return 200, payload
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         # Never log request bodies or QR codes; only method + path.
@@ -215,6 +312,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/health":
             self._send_json(200, {"status": "ok"})
+            return
+        m = re.fullmatch(r"/api/report/(\d+)", path)
+        if m:
+            code, payload = build_real_report(m.group(1))
+            self._send_json(code, payload)
             return
         m = re.fullmatch(r"/api/pix/(\d+)", path)
         if m:
