@@ -300,6 +300,37 @@ def _money_brl(value):
                       .replace(",", "X").replace(".", ",").replace("X", "."))
 
 
+def _extract_year(raw):
+    """Extrai o ano (4 digitos) de uma data em qualquer formato
+    (DD/MM/AAAA, AAAA-MM-DD, '12/09/2025 00:00'...). Devolve '' se nao
+    houver ano. Evita o bug de abertura[-4:]: quando a data vinha com
+    hora ('12/09/2025 00:00'), os ultimos 4 caracteres viravam '0:00'
+    e a capa mostrava 'Abertura: 0:00' (caso real 2026-12-09)."""
+    import re
+    match = re.search(r"(19|20)\d{2}", _str(raw))
+    return match.group(0) if match else ""
+
+
+def _fmt_date_br(raw):
+    """Normaliza uma data da API para DD/MM/AAAA (ou MM/AAAA quando so
+    vier mes/ano, ex. '03/2019'). Devolve '' se nao der para
+    interpretar. Usado para o inicio de relacionamento do SCR."""
+    import re
+    text = _str(raw)
+    if not text:
+        return ""
+    match = re.search(r"(\d{2})/(\d{2})/(\d{4})", text)
+    if match:
+        return "%s/%s/%s" % (match.group(1), match.group(2), match.group(3))
+    match = re.search(r"(\d{4})-(\d{2})-(\d{2})", text)
+    if match:
+        return "%s/%s/%s" % (match.group(3), match.group(2), match.group(1))
+    match = re.search(r"(\d{2})/(\d{4})", text)
+    if match:
+        return "%s/%s" % (match.group(1), match.group(2))
+    return ""
+
+
 def _today_str():
     from datetime import datetime
     now = datetime.now()
@@ -437,8 +468,8 @@ def build_report(documento, results):
         razao = _str(cad.get("razaoSocial")) or _str(qsa.get("nomeEmpresarial"))
         renda = _num(cad.get("faturamentoPresumido"))
         setor = _str(cad.get("cnaeDescricao")) or "—"
-        abertura = _str(cad.get("dataFundacao")) or _str(qsa.get("dataAbertura"))
-        abertura = abertura[-4:] if len(abertura) >= 4 else "—"
+        abertura = (_extract_year(cad.get("dataFundacao"))
+                    or _extract_year(qsa.get("dataAbertura")) or "—")
         telefones = [t.get("telefoneComDDD") for t in (cad.get("telefones") or [])
                      if isinstance(t, dict) and t.get("telefoneComDDD")]
         emails = [e.get("enderecoEmail") for e in (cad.get("emails") or [])
@@ -470,8 +501,7 @@ def build_report(documento, results):
         razao = _str(cad.get("nome")).upper()
         renda = _num(cad.get("rendaEstimada"))
         setor = "Pessoa Física"
-        rel_inicio = _str(scr_r.get("dataInicioRelacionamento"))
-        abertura = rel_inicio[-4:] if len(rel_inicio) >= 4 else "—"
+        abertura = _extract_year(scr_r.get("dataInicioRelacionamento")) or "—"
         telefones = [t.get("telefoneComDDD") for t in (cad.get("telefones") or [])
                      if isinstance(t, dict) and t.get("telefoneComDDD")]
         emails = [e.get("enderecoEmail") for e in (cad.get("emails") or [])
@@ -572,39 +602,93 @@ def build_report(documento, results):
                     or scr_prejuizo > 0 or processos_total > 0
                     or grade in ("B", "C", "C-"))
 
-    # --- Leitura tecnica (mesmo padrao de 3 ramos do site) ---
-    if not restrito:
-        ia_texto = (
-            "Não existem registros que indiquem inadimplência ou qualquer "
-            "fator que represente risco relevante. O score de crédito é "
-            "consistente, indicando confiabilidade. A renda estimada de "
-            "%s é suficiente para garantir a capacidade de pagamento de %s "
-            "por mês, com comprometimento de apenas %d%%."
-            % (_money_brl(renda), _money_brl(capacidade), comp))
-    elif grade in ("BB", "B"):
-        ia_texto = (
-            "Foram identificados apontamentos que elevam o risco da "
-            "operação, com comprometimento de renda de %d%% sobre a renda "
-            "estimada de %s. A capacidade de pagamento existe, mas é mais "
-            "estreita: recomenda-se cautela, garantias adicionais ou "
-            "limite reduzido até a regularização das pendências."
-            % (comp, _money_brl(renda)))
+    # --- Endividamento: calculado dos valores reais, nao do rotulo
+    # tipico da faixa de rating. Um documento sem nenhuma divida
+    # (bureau, protesto, SCR vencido e prejuizo zerados) nao pode sair
+    # "Alto" so porque o score e B (caso real 2026-12-09: tudo zerado
+    # e o PDF dizia "Endividamento: Alto").
+    divida_ruim = pend_valor + protesto_valor + scr_vencido + scr_prejuizo
+    if scr_prejuizo > 0:
+        endiv = "Muito Alto"
+    elif divida_ruim > 0:
+        if renda > 0:
+            _razao_divida = divida_ruim / renda
+            endiv = ("Moderado" if _razao_divida < 0.5 else
+                     "Alto" if _razao_divida < 1.5 else "Muito Alto")
+        else:
+            endiv = "Alto"
+    elif scr_vencer > 0:
+        endiv = ("Moderado" if renda > 0 and scr_vencer / renda > 2
+                 else "Baixo")
     else:
-        ia_texto = (
-            "A leitura técnica indica risco elevado: comprometimento de "
-            "renda de %d%%, pendências registradas em bureau e valores "
-            "vencidos no SCR. A renda estimada de %s não comporta novo "
-            "crédito nas condições usuais sem regularização prévia e "
-            "análise manual detalhada."
-            % (comp, _money_brl(renda)))
+        endiv = "Baixo"
+    rating["endiv"] = endiv
+
+    # --- Leitura tecnica: texto 100% condicional aos dados reais. Cada
+    # frase so afirma o que os numeros mostram: sem apontamentos, diz
+    # que nao ha apontamentos; com renda 0, nao apresenta o
+    # comprometimento como fracao da renda; capacidade so e afirmada
+    # quando e maior que zero.
+    apontamentos = []
+    if pend_qtd > 0:
+        apontamentos.append("%d pendência(s) em bureau (%s)"
+                            % (pend_qtd, _money_brl(pend_valor)))
+    if protesto_qtd > 0:
+        apontamentos.append("%d protesto(s) em cartório (%s)"
+                            % (protesto_qtd, _money_brl(protesto_valor)))
+    if processos_total > 0:
+        apontamentos.append("%d processo(s) judicial(is) (%s)"
+                            % (processos_total, _money_brl(processos_valor)))
+    if scr_vencido > 0:
+        apontamentos.append("%s vencido no SCR" % _money_brl(scr_vencido))
+    if scr_prejuizo > 0:
+        apontamentos.append("%s de prejuízo no SCR" % _money_brl(scr_prejuizo))
+    tem_apontamentos = len(apontamentos) > 0
+    sem_historico_scr = (inst == 0 and ops == 0
+                         and scr_vencer == 0 and scr_limite == 0)
+    if tem_apontamentos:
+        ia_texto = ("Foram identificados apontamentos que elevam o risco "
+                    "da operação: " + "; ".join(apontamentos) + ".")
+    else:
+        ia_texto = ("Não há apontamentos: nenhuma pendência em bureau, "
+                    "nenhum protesto em cartório, nenhum processo "
+                    "judicial e nenhum valor vencido ou prejuízo no SCR.")
+    if sem_historico_scr:
+        ia_texto += (" O que mais pesa na nota é a ausência de histórico: "
+                     "o documento não tem operações registradas no SCR, "
+                     "então o banco não tem comportamento de crédito para "
+                     "avaliar.")
+    elif grade in ("C", "C-"):
+        ia_texto += (" O comprometimento de renda está alto e o histórico "
+                     "de crédito pesa contra novas aprovações.")
+    if renda > 0:
+        ia_texto += (" A renda estimada é de %s, com comprometimento de "
+                     "%d%% e capacidade mensal de %s."
+                     % (_money_brl(renda), comp, _money_brl(capacidade)))
+    else:
+        ia_texto += (" A renda estimada não foi retornada nesta consulta, "
+                     "por isso a capacidade mensal e o limite sugerido "
+                     "aparecem zerados. O comprometimento de %d%% é a "
+                     "faixa de referência do score, não uma fração medida "
+                     "da renda." % comp)
+    if tem_apontamentos:
+        ia_texto += (" Recomenda-se regularizar as pendências antes de "
+                     "pedir novo crédito; a nota tende a subir após as "
+                     "baixas.")
+    elif sem_historico_scr:
+        ia_texto += (" Recomenda-se construir histórico bancário — conta "
+                     "movimentada, cartão e pagamentos em dia — antes de "
+                     "buscar limites maiores.")
+    elif grade in ("B", "BB"):
+        ia_texto += (" Recomenda-se cautela, garantias adicionais ou "
+                     "limite reduzido até a melhora do perfil.")
+    else:
+        ia_texto += (" Perfil sem restrições relevantes; manter os "
+                     "pagamentos em dia.")
     if is_pep:
         ia_texto += (" O titular consta como pessoa politicamente exposta "
                      "(PEP); isso não é uma restrição, mas bancos podem "
                      "pedir documentação adicional.")
-    if processos_total > 0:
-        ia_texto += (" Constam %d processo(s) judicial(is), somando %s em "
-                     "valores de ações." % (processos_total,
-                                            _money_brl(processos_valor)))
 
     # --- Historico de consultas: a API nao devolve quem consultou o
     # documento antes. Zeros + so a consulta atual (honesto). ---
@@ -661,6 +745,7 @@ def build_report(documento, results):
         "sancionadoTransparencia": sancionado,
         "scrFaixaRisco": faixa_risco,
         "scrMesReferencia": _str(scr_r.get("mesReferencia")),
+        "scrDesde": _fmt_date_br(scr_r.get("dataInicioRelacionamento")),
         "warnings": warnings,
     }
     return data
