@@ -348,6 +348,24 @@ def run_consultation(documento, token, fetcher=None, previous=None):
             continue
         retorno = payload.get("retorno") if isinstance(payload, dict) else None
         if not isinstance(retorno, dict):
+            # "Documento Entidade Não Encontrada" num produto de
+            # registros (SCR, protestos, processos, dossiê, PEP) não é
+            # erro: significa que não há registros — o relatório sai
+            # com zeros nesse bloco. A Direct Data cobra a consulta
+            # mesmo assim, então o preço entra no total. (Verificado
+            # 2026-12-09: o CNPJ 69.834.198/0001-05 não tem registro no
+            # SCR — MEI sem operações de crédito no Bacen — e a
+            # consulta inteira caía por causa disso.)
+            meta = payload.get("metaDados") if isinstance(payload, dict) else None
+            resultado = _str((meta or {}).get("resultado")).lower()
+            resultado = resultado.replace("ã", "a").replace("õ", "o")
+            if key in ("scr", "protestos", "processos", "dossie", "pep") \
+                    and "nao encontrada" in resultado:
+                products_out[key] = {"status": "ok (sem registros)",
+                                     "price": price}
+                results[key] = {}
+                total += price
+                continue
             products_out[key] = {"status": "error", "price": price,
                                  "error": "resposta sem objeto retorno"}
             errors.append(key)
