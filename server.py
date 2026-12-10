@@ -35,6 +35,10 @@ Endpoints:
                              retry reaproveita os produtos ja consultados.
                              Com a flag desligada (padrao), responde 503 e
                              o site continua no fluxo simulado.
+    POST /api/stats       -> {"event": "visit"|"click_consultar"|"pix_gerado"}
+                             registra um evento de uso do site (so contagem,
+                             sem nenhum dado do cliente). GET /api/stats
+                             devolve totais e ultimas 1h/24h por evento.
 
 Direct Data: ver directd.py. O token vive so em DIRECTD_TOKEN (env
 secreto no Render); nunca em codigo, log ou GitHub.
@@ -47,8 +51,10 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import urllib.request
 import uuid
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
@@ -94,6 +100,75 @@ no Muse.</p>
 # Never store a qr_code here beyond what is returned to the client once.
 PAYMENTS = {}
 PAYMENTS_LOCK = threading.Lock()
+
+# Contador simples de uso do site (visitas e cliques). So contagem por
+# evento, com timestamp; nenhum dado do cliente (sem CPF/CNPJ, sem IP).
+# Eventos ficam em stats.jsonl ao lado deste arquivo e sao apagados apos
+# 30 dias. O disco do host gratuito e efemero: um restart/redeploy do
+# servico zera a contagem. Vendas continuam sendo a fonte do Mercado
+# Pago (monitor separado) e nao dependem daqui.
+STATS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stats.jsonl")
+STATS_LOCK = threading.Lock()
+STATS_EVENTS = ("visit", "click_consultar", "pix_gerado")
+STATS_RETENTION_DAYS = 30
+
+
+def _stats_load():
+    events = []
+    try:
+        if os.path.exists(STATS_FILE):
+            with open(STATS_FILE, "r", encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        events.append(json.loads(line))
+                    except ValueError:
+                        pass
+    except Exception:
+        return []
+    return events
+
+
+def _stats_prune(events, now):
+    cutoff = now - STATS_RETENTION_DAYS * 86400
+    return [e for e in events
+            if isinstance(e, dict) and e.get("t", 0) >= cutoff]
+
+
+def stats_record(event):
+    """Registra um evento de uso. Nunca quebra o fluxo: retorna False em erro."""
+    if event not in STATS_EVENTS:
+        return False
+    now = time.time()
+    with STATS_LOCK:
+        try:
+            events = _stats_prune(_stats_load(), now)
+            events.append({"t": now, "event": event})
+            with open(STATS_FILE, "w", encoding="utf-8") as f:
+                for e in events:
+                    f.write(json.dumps(e) + "\n")
+        except Exception:
+            return False
+    return True
+
+
+def stats_summary():
+    now = time.time()
+    with STATS_LOCK:
+        events = _stats_load()
+
+    def count(ev, seconds=None):
+        return sum(1 for e in events
+                   if e.get("event") == ev
+                   and (seconds is None or e.get("t", 0) >= now - seconds))
+    out = {"since": None, "total": {}, "last_24h": {}, "last_1h": {}}
+    if events:
+        first = min(e.get("t", now) for e in events)
+        out["since"] = datetime.fromtimestamp(first, tz=timezone.utc).isoformat()
+    for ev in STATS_EVENTS:
+        out["total"][ev] = count(ev)
+        out["last_24h"][ev] = count(ev, 86400)
+        out["last_1h"][ev] = count(ev, 3600)
+    return out
 
 
 def run_helper(args, timeout=60):
@@ -313,6 +388,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/health":
             self._send_json(200, {"status": "ok"})
             return
+        if path == "/api/stats":
+            self._send_json(200, stats_summary())
+            return
         m = re.fullmatch(r"/api/report/(\d+)", path)
         if m:
             code, payload = build_real_report(m.group(1))
@@ -336,6 +414,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        if path == "/api/stats":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = 0
+            raw = self.rfile.read(length) if length > 0 else b""
+            try:
+                body = json.loads(raw.decode() or "{}")
+            except (ValueError, UnicodeDecodeError):
+                self._send_json(400, {"error": "invalid JSON"})
+                return
+            if stats_record(str(body.get("event", ""))):
+                self._send_json(200, {"ok": True})
+            else:
+                self._send_json(400, {"error": "invalid event"})
+            return
         if path != "/api/pix":
             self._send_json(404, {"error": "not found"})
             return
@@ -373,6 +467,10 @@ class Handler(BaseHTTPRequestHandler):
         # Log only id + status. Never log qr_code or the full payload.
         sys.stderr.write("pix created payment_id=%s status=%s\n"
                          % (payment["payment_id"], payment["status"]))
+        try:
+            stats_record("pix_gerado")
+        except Exception:
+            pass
         self._send_json(200, payment)
 
 
