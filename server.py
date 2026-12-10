@@ -1,6 +1,6 @@
 """VR CRED Pix server (stdlib only).
 
-Generates one Mercado Pago Pix QR Code per consultation, R$ 1,00 (TESTE),
+Generates one Mercado Pago Pix QR Code per consultation, R$ 80,00,
 after the client clicks Consultar on the VR CRED site.
 
 Security: the Mercado Pago Access Token is NEVER in this file, in any
@@ -58,7 +58,7 @@ except Exception:  # noqa: BLE001 - sem directd.py, o modo real fica off
     directd = None
 
 PORT = int(os.environ.get("PORT", "8080"))
-AMOUNT = "1"
+AMOUNT = "80"
 DESCRIPTION = "VR CRED - Rating Bancario Completo"
 CREATE_HELPER = os.path.expanduser(
     "~/workspace/custom-connectors/custom.mercadopago/bin/create_pix_payment.py"
@@ -83,7 +83,7 @@ ROOT_HTML = """<!DOCTYPE html>
 <span class="ok">&#9679; online</span>
 <h1>VR CRED &mdash; Servidor Pix</h1>
 <p>Este servidor est&aacute; no ar e pronto para gerar o QR Code Pix de
-<strong>R$ 1,00 (teste)</strong> quando o cliente clica em <strong>Consultar</strong>
+<strong>R$ 80,00</strong> quando o cliente clica em <strong>Consultar</strong>
 no site da VR CRED.</p>
 <p>Este endere&ccedil;o <strong>n&atilde;o &eacute; o site</strong> &mdash;
 &eacute; s&oacute; o servidor de pagamento. O site abre pelo cart&atilde;o
@@ -130,14 +130,14 @@ def mp_request(method, path, body=None):
 
 
 def create_pix(email):
-    """Create a R$ 1,00 (TESTE) Pix payment.
+    """Create a R$ 80,00 Pix payment.
 
     On Render/hosting: direct API call with MERCADO_PAGO_ACCESS_TOKEN.
     Locally (no env token): via the stored-credential helper.
     """
     if os.environ.get("MERCADO_PAGO_ACCESS_TOKEN"):
         data = mp_request("POST", "/v1/payments", {
-            "transaction_amount": 1.0,
+            "transaction_amount": 80.0,
             "description": DESCRIPTION,
             "payment_method_id": "pix",
             "payer": {"email": email},
