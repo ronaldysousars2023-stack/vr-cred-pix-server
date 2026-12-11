@@ -71,11 +71,35 @@ CREATE_HELPER = os.path.expanduser(
 )
 GET_HELPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "get_payment.py")
 
-# CORS: put the public VR CRED site origin(s) here in production, e.g.
-# ALLOWED_ORIGINS = ["https://muse.ai"]
-# Default "*" is only for local testing, so the site can be tried from
-# any origin while developing. Tighten it before going live.
-ALLOWED_ORIGINS = ["*"]
+# CORS (blindagem 2026-12-10): so as origens do site oficial. NUNCA "*"
+# em producao: com "*", qualquer site na internet podia chamar a API
+# (gerar Pix, mandar estatisticas falsas) direto do navegador do
+# visitante. O navegador bloqueia a resposta quando a origem nao esta
+# nesta lista; requisicoes sem Origin (curl, monitoramento) nao sao
+# afetadas pelo CORS — para elas vale o rate limit abaixo.
+# localhost/127.0.0.1 (qualquer porta) continua liberado para testes
+# locais; so a propria maquina consegue apresentar essa origem.
+# O endereco espelho do GitHub Pages tambem esta liberado: e o mesmo
+# site do Ronaldy (mesmo conteudo, mesmo dono) — sem ele, abrir o site
+# por esse endereco quebrava o Pix. Sites de terceiros continuam fora.
+ALLOWED_ORIGINS = [
+    "https://vrcredacessoria.com.br",
+    "https://www.vrcredacessoria.com.br",
+    "https://ronaldysousars2023-stack.github.io",
+]
+
+# Rate limiting (blindagem 2026-12-10): teto por IP, em memoria, por
+# janela deslizante — sem banco, sem dependencia externa. Valores
+# generosos para uso humano normal (um cliente gera no max. alguns
+# Pix por hora); o objetivo e barrar abuso em massa (gerar centenas
+# de Pix ou falsificar as estatisticas), nao travar cliente legitimo.
+# GET /health e GET /api/report/<id> (pagamento ja aprovado) NAO sao
+# limitados. Atras do proxy do Render o IP real vem em X-Forwarded-For
+# (primeiro da lista); sem ele, usa o IP da conexao.
+RATE_LIMITS = {
+    ("POST", "/api/pix"): (30, 3600),     # 30 geracoes de Pix / hora / IP
+    ("POST", "/api/stats"): (120, 3600),  # 120 eventos / hora / IP
+}
 
 # Pagina simples na raiz: abrir a URL do servidor no navegador nao pode
 # parecer erro. Isso aqui NAO e o site da VR CRED, e so o servidor Pix.
@@ -169,6 +193,59 @@ def stats_summary():
         out["last_24h"][ev] = count(ev, 86400)
         out["last_1h"][ev] = count(ev, 3600)
     return out
+
+
+# Estado do rate limit: (metodo, caminho, ip) -> [timestamps].
+_RATE_BUCKETS = {}
+_RATE_LOCK = threading.Lock()
+
+
+def _origin_allowed(origin):
+    """True se a origem pode chamar a API (lista oficial + localhost)."""
+    if not origin:
+        return False
+    if origin in ALLOWED_ORIGINS:
+        return True
+    try:
+        parsed = urlparse(origin)
+    except ValueError:
+        return False
+    if parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1"):
+        return True
+    return False
+
+
+def _client_ip(handler):
+    """IP do cliente: X-Forwarded-For (proxy do Render) ou da conexao."""
+    xff = handler.headers.get("X-Forwarded-For", "")
+    if xff:
+        return xff.split(",")[0].strip()
+    return handler.client_address[0]
+
+
+def _rate_limited(method, path, ip):
+    """Janela deslizante por IP. Retorna (limitado, segundos_para_tentar)."""
+    spec = RATE_LIMITS.get((method, path))
+    if not spec:
+        return False, 0
+    limit, window = spec
+    now = time.time()
+    with _RATE_LOCK:
+        key = (method, path, ip)
+        bucket = _RATE_BUCKETS.setdefault(key, [])
+        bucket[:] = [t for t in bucket if t > now - window]
+        if len(bucket) >= limit:
+            retry = int(bucket[0] + window - now) + 1
+            return True, max(retry, 1)
+        bucket.append(now)
+        # Limpeza leve: se o dicionario crescer demais, descarta baldes
+        # vazios/expirados para nao acumular memoria.
+        if len(_RATE_BUCKETS) > 5000:
+            for k in list(_RATE_BUCKETS):
+                times = _RATE_BUCKETS[k]
+                if not times or times[-1] <= now - window:
+                    del _RATE_BUCKETS[k]
+    return False, 0
 
 
 def run_helper(args, timeout=60):
@@ -347,11 +424,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _cors_headers(self):
         origin = self.headers.get("Origin", "")
-        allowed = "*" if "*" in ALLOWED_ORIGINS else (
-            origin if origin in ALLOWED_ORIGINS else ""
-        )
-        if allowed:
-            self.send_header("Access-Control-Allow-Origin", allowed)
+        if _origin_allowed(origin):
+            self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
@@ -361,6 +435,17 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self._cors_headers()
         self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_rate_limited(self, retry_after):
+        body = json.dumps({"error": "too many requests",
+                           "retry_after": retry_after}).encode()
+        self.send_response(429)
+        self._cors_headers()
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Retry-After", str(retry_after))
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -425,6 +510,11 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, UnicodeDecodeError):
                 self._send_json(400, {"error": "invalid JSON"})
                 return
+            limited, retry = _rate_limited("POST", "/api/stats",
+                                           _client_ip(self))
+            if limited:
+                self._send_rate_limited(retry)
+                return
             if stats_record(str(body.get("event", ""))):
                 self._send_json(200, {"ok": True})
             else:
@@ -442,6 +532,14 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(raw.decode() or "{}")
         except (ValueError, UnicodeDecodeError):
             self._send_json(400, {"error": "invalid JSON"})
+            return
+
+        # Limite ANTES da validacao: pedido invalido tambem conta, para
+        # que um abuso (mil pedidos invalidos/validos) seja barrado sem
+        # chegar a criar Pix.
+        limited, retry = _rate_limited("POST", "/api/pix", _client_ip(self))
+        if limited:
+            self._send_rate_limited(retry)
             return
 
         documento = re.sub(r"\D", "", str(body.get("documento", "")))
