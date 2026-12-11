@@ -23,6 +23,7 @@ simulados COM os rotulos "simulado/educacional".
 """
 import json
 import os
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -152,28 +153,45 @@ def _param_name(kind, documento):
     return kind
 
 
-def directd_get(endpoint, documento, token, timeout=30):
+def directd_get(endpoint, documento, token, timeout=90, attempts=3):
     """Uma chamada GET a apiv3.directd.com.br. Retorna o JSON decodificado
-    (metaDados + retorno). Nunca registra token ou payload."""
+    (metaDados + retorno). Nunca registra token ou payload.
+
+    Timeout de 90s (o SCR Detalhada pode demorar mais que os 30s antigos
+    em empresas com muita movimentacao) e ate 3 tentativas em falhas
+    transitorias do provedor (timeout, 408, 500, 502, 503, 504), com
+    pausas de 5s e 15s. Erros definitivos (400, 401, 403, 404) nao sao
+    repetidos. Nota: se uma tentativa der timeout mas o provedor tiver
+    processado e cobrado, a repeticao pode cobrar o produto de novo —
+    custo pequeno (max. o preco do produto), absorvido pela margem."""
     # O parametro de documento e CPF ou CNPJ conforme o tamanho; o
     # parametro de autenticacao e sempre TOKEN.
     params = {_param_name("DOC", documento): documento, "TOKEN": token}
     url = BASE_URL + endpoint + "?" + urllib.parse.urlencode(params)
     req = urllib.request.Request(url, method="GET",
                                  headers={"Accept": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8", "replace"))
-    except urllib.error.HTTPError as exc:
-        hints = {400: "requisicao invalida", 401: "token invalido",
-                 403: "saldo insuficiente", 404: "nao encontrado",
-                 408: "timeout", 500: "falha no provedor",
-                 503: "produto em manutencao"}
-        raise DirectDError("Direct Data %s: %s"
-                           % (endpoint, hints.get(exc.code, "HTTP %d" % exc.code)))
-    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
-        raise DirectDError("Direct Data %s: %s"
-                           % (endpoint, str(exc)[:120]))
+    hints = {400: "requisicao invalida", 401: "token invalido",
+             403: "saldo insuficiente", 404: "nao encontrado",
+             408: "timeout", 500: "falha no provedor",
+             503: "produto em manutencao"}
+    transient = {408, 500, 502, 503, 504}
+    last_error = None
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(5 if attempt == 1 else 15)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as exc:
+            last_error = DirectDError(
+                "Direct Data %s: %s"
+                % (endpoint, hints.get(exc.code, "HTTP %d" % exc.code)))
+            if exc.code not in transient:
+                raise last_error
+        except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+            last_error = DirectDError("Direct Data %s: %s"
+                                      % (endpoint, str(exc)[:120]))
+    raise last_error
 
 
 def _num(value, default=0.0):
