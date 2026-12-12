@@ -35,6 +35,8 @@ Endpoints:
                              retry reaproveita os produtos ja consultados.
                              Com a flag desligada (padrao), responde 503 e
                              o site continua no fluxo simulado.
+    GET  /api/saldo       -> saldo ESTIMADO Direct Data + pode vender PF/PJ
+                             (trava de saldo 2026-12-12; ver bloco abaixo)
     POST /api/stats       -> {"event": "visit"|"click_consultar"|"pix_gerado"}
                              registra um evento de uso do site (so contagem,
                              sem nenhum dado do cliente). GET /api/stats
@@ -135,6 +137,136 @@ STATS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stats.jso
 STATS_LOCK = threading.Lock()
 STATS_EVENTS = ("visit", "click_consultar", "pix_gerado")
 STATS_RETENTION_DAYS = 30
+
+
+# ---------------------------------------------------------------------
+# Trava de saldo Direct Data (2026-12-12, aprovada pelo Ronaldy:
+# "prevenir quero pra ontem" + WhatsApp no erro + alerta de saldo baixo).
+#
+# A Direct Data NAO expoe endpoint de saldo na API v3 (conferido na
+# documentacao/conector em 2026-12-12: so produtos de consulta; saldo
+# insuficiente so aparece como HTTP 403 na hora da consulta). Entao o
+# controle e ESTIMADO:
+#   - DIRECTD_SALDO_ESTIMADO_INICIAL (env no Render): saldo estimado
+#     no momento em que o servidor sobe. Sem essa env, a trava fica
+#     DESLIGADA (comportamento antigo) para nunca travar venda por
+#     configuracao faltando.
+#   - Cada consulta real decrementa o custo real retornado
+#     (total_cost do directd.run_consultation, inclusive parcial).
+#   - Cada Pix gerado RESERVA o custo da consulta (PF R$ 12,41 /
+#     PJ R$ 17,79, Caminho 2) por ate 3h: dois clientes nao compram
+#     a mesma ultima consulta. Reserva vencida sem pagamento libera.
+#   - POST /api/pix recusa com 503 "consultas_indisponiveis" quando o
+#     saldo estimado livre nao cobre a consulta pedida: o cliente NAO
+#     paga por algo que nao da para entregar.
+#   - O saldo estimado persiste em saldo_estimado.json ao lado deste
+#     arquivo. O disco do Render free e efemero: restart/redeploy
+#     volta ao valor da env. AO RECARREGAR na Direct Data, atualizar
+#     DIRECTD_SALDO_ESTIMADO_INICIAL no Render para o novo saldo
+#     (o servico reinicia e passa a contar dele).
+#   - VR_CRED_WHATSAPP (env, so digitos com DDI+DDD, ex. 55859...)
+#     e devolvido nas respostas de indisponibilidade/erro para o site
+#     montar o botao. Sem numero, o site mostra so a mensagem.
+#   - GET /api/saldo expoe o estimado e os flags pode_vender/alerta
+#     para o monitor avisar o Ronaldy antes de acabar. Nao expoe
+#     token nem dado de cliente.
+CUSTO_CONSULTA = {"PF": 12.41, "PJ": 17.79}
+SALDO_ALERTA_BAIXO = 35.58  # menos de 2 consultas PJ restantes
+SALDO_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "saldo_estimado.json")
+SALDO_LOCK = threading.Lock()
+RESERVA_TTL_SEG = 3 * 3600
+_reservas = {}  # payment_id -> (valor, timestamp)
+
+
+def _saldo_inicial_env():
+    raw = os.environ.get("DIRECTD_SALDO_ESTIMADO_INICIAL", "").strip()
+    if not raw:
+        return None
+    try:
+        return round(float(raw.replace(",", ".")), 2)
+    except ValueError:
+        return None
+
+
+def _saldo_load():
+    """Saldo estimado atual; None = trava desligada (sem env)."""
+    inicial = _saldo_inicial_env()
+    if inicial is None:
+        return None
+    try:
+        with open(SALDO_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        # Se a env mudou (recarga), o valor novo manda: o arquivo so
+        # vale enquanto a env for a mesma que o gerou.
+        if float(data.get("env_inicial")) == inicial:
+            return round(float(data.get("saldo")), 2)
+    except Exception:
+        pass
+    return inicial
+
+
+def _saldo_save(saldo):
+    try:
+        with open(SALDO_FILE, "w", encoding="utf-8") as f:
+            json.dump({"env_inicial": _saldo_inicial_env(),
+                       "saldo": round(saldo, 2)}, f)
+    except Exception:
+        pass
+
+
+def _reservado_agora(now=None):
+    now = now or time.time()
+    expiradas = [pid for pid, (_, ts) in _reservas.items()
+                 if now - ts > RESERVA_TTL_SEG]
+    for pid in expiradas:
+        del _reservas[pid]
+    return round(sum(v for v, _ in _reservas.values()), 2)
+
+
+def saldo_status():
+    """Estado da trava para GET /api/saldo e para a decisao do Pix."""
+    with SALDO_LOCK:
+        saldo = _saldo_load()
+        reservado = _reservado_agora()
+    whatsapp = re.sub(r"\D", "", os.environ.get("VR_CRED_WHATSAPP", ""))
+    if saldo is None:
+        return {"trava_ativa": False, "saldo_estimado": None,
+                "reservado": reservado, "saldo_livre": None,
+                "custo_pf": CUSTO_CONSULTA["PF"],
+                "custo_pj": CUSTO_CONSULTA["PJ"],
+                "pode_vender_pf": True, "pode_vender_pj": True,
+                "alerta_baixo": False,
+                "whatsapp": whatsapp or None}
+    livre = round(saldo - reservado, 2)
+    return {"trava_ativa": True, "saldo_estimado": saldo,
+            "reservado": reservado, "saldo_livre": livre,
+            "custo_pf": CUSTO_CONSULTA["PF"],
+            "custo_pj": CUSTO_CONSULTA["PJ"],
+            "pode_vender_pf": livre >= CUSTO_CONSULTA["PF"],
+            "pode_vender_pj": livre >= CUSTO_CONSULTA["PJ"],
+            "alerta_baixo": saldo < SALDO_ALERTA_BAIXO,
+            "whatsapp": whatsapp or None}
+
+
+def saldo_reservar(payment_id, tipo):
+    with SALDO_LOCK:
+        if _saldo_load() is None:
+            return
+        _reservas[str(payment_id)] = (CUSTO_CONSULTA[tipo], time.time())
+
+
+def saldo_debitar(payment_id, custo_real):
+    """Consulta rodou: libera a reserva e debita o custo real cobrado."""
+    with SALDO_LOCK:
+        _reservas.pop(str(payment_id), None)
+        saldo = _saldo_load()
+        if saldo is None or not custo_real:
+            return
+        novo = round(saldo - float(custo_real), 2)
+        _saldo_save(novo)
+        sys.stderr.write("saldo estimado debitado custo=%.2f saldo=%.2f\n"
+                         % (float(custo_real), novo))
 
 
 def _stats_load():
@@ -383,6 +515,11 @@ def build_real_report(payment_id):
     except Exception as exc:
         return 502, {"error": "direct data failed",
                      "detail": str(exc)[:200]}
+    # Trava de saldo: debita o custo real cobrado (inclusive parcial
+    # em falha) e libera a reserva deste pagamento. Retry que reaproveita
+    # produtos ja consultados retorna total_cost so dos novos produtos,
+    # entao nao debita duas vezes pelo mesmo produto.
+    saldo_debitar(payment_id, result.get("total_cost", 0.0))
     # Guarda o parcial para retry sem cobrar de novo os produtos ok.
     with PAYMENTS_LOCK:
         PAYMENTS[payment_id]["directd_partial"] = {
@@ -476,6 +613,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/stats":
             self._send_json(200, stats_summary())
             return
+        if path == "/api/saldo":
+            self._send_json(200, saldo_status())
+            return
         m = re.fullmatch(r"/api/report/(\d+)", path)
         if m:
             code, payload = build_real_report(m.group(1))
@@ -551,6 +691,22 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "email invalido"})
             return
 
+        # Trava de saldo (2026-12-12): sem saldo estimado para esta
+        # consulta, NAO gera Pix. O cliente nao paga por algo que nao
+        # da para entregar; o site mostra indisponibilidade + WhatsApp.
+        tipo = "PF" if len(documento) == 11 else "PJ"
+        st = saldo_status()
+        if st["trava_ativa"] and not st["pode_vender_" + tipo.lower()]:
+            sys.stderr.write("pix recusado sem saldo tipo=%s livre=%.2f\n"
+                             % (tipo, st["saldo_livre"]))
+            self._send_json(503, {
+                "error": "consultas_indisponiveis",
+                "detail": "Consultas temporariamente indisponíveis. "
+                          "Tente novamente em instantes.",
+                "whatsapp": st["whatsapp"],
+            })
+            return
+
         try:
             payment = create_pix(email)
         except Exception as exc:
@@ -562,6 +718,7 @@ class Handler(BaseHTTPRequestHandler):
                 "documento": documento,
                 "status": payment["status"],
             }
+        saldo_reservar(payment["payment_id"], tipo)
         # Log only id + status. Never log qr_code or the full payload.
         sys.stderr.write("pix created payment_id=%s status=%s\n"
                          % (payment["payment_id"], payment["status"]))
