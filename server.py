@@ -28,6 +28,18 @@ Endpoints:
     GET  /api/report/<payment_id>
                           -> relatorio com DADOS REAIS da Direct Data, no
                              mesmo formato que o site usa em render(d).
+                             Exige o codigo secreto do pagamento no header
+                             X-Report-Token (link assinado 2026-12-13,
+                             opcao 1): na criacao do Pix o servidor gera
+                             um codigo aleatorio forte, grava na metadata
+                             do pagamento no Mercado Pago e entrega ao
+                             site (campo report_token), que guarda no
+                             aparelho do cliente. A verificacao le a
+                             metadata via MP (cache curto em memoria);
+                             sem codigo (ou errado), 403. Grace padrao
+                             ate 2026-12-17T23:59:59-03 para quem pagou
+                             antes: ate la, pedido SEM codigo ainda abre
+                             (codigo errado, nunca).
                              So funciona com DIRECTD_ENABLED=1 e com o Pix
                              APROVADO (o servidor confere no Mercado Pago
                              antes de chamar a Direct Data). Dedupe por
@@ -47,9 +59,13 @@ secreto no Render); nunca em codigo, log ou GitHub.
 
 Run: python3 server.py   (port 8080 by default, override with PORT)
 """
+import base64
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import threading
@@ -95,13 +111,115 @@ ALLOWED_ORIGINS = [
 # generosos para uso humano normal (um cliente gera no max. alguns
 # Pix por hora); o objetivo e barrar abuso em massa (gerar centenas
 # de Pix ou falsificar as estatisticas), nao travar cliente legitimo.
-# GET /health e GET /api/report/<id> (pagamento ja aprovado) NAO sao
-# limitados. Atras do proxy do Render o IP real vem em X-Forwarded-For
+# GET /health nao e limitado; GET /api/report/<id> tem teto alto por
+# IP (link assinado 2026-12-13) so para barrar varredura em massa.
+# Atras do proxy do Render o IP real vem em X-Forwarded-For
 # (primeiro da lista); sem ele, usa o IP da conexao.
 RATE_LIMITS = {
     ("POST", "/api/pix"): (30, 3600),     # 30 geracoes de Pix / hora / IP
     ("POST", "/api/stats"): (120, 3600),  # 120 eventos / hora / IP
+    ("GET", "/api/report"): (120, 3600),  # tentativas de relatorio / hora / IP
 }
+
+# ---------------------------------------------------------------------
+# Link assinado do relatorio (2026-12-13, aprovado pelo Ronaldy;
+# redesenho opcao 1 na mesma noite).
+#
+# Antes, quem tivesse o numero do pagamento abria o relatorio do
+# cliente. Agora, na criacao do Pix, o servidor gera um codigo
+# ALEATORIO forte (secrets.token_urlsafe(32), ~256 bits), grava na
+# metadata do pagamento no Mercado Pago (chave vrcred_report_code) e
+# entrega ao site (campo report_token), que guarda no aparelho junto
+# da sessao (3 dias) — cliente nao cadastra nada e nao digita codigo.
+# Nao ha segredo compartilhado para transportar: a fonte da verdade e
+# a metadata no MP, lida com a credencial autenticada do servidor
+# (Render) ou do conector (local/monitor). Sobrevive a restart do
+# servidor. O codigo nunca vai para log nem para URL (header).
+#
+# Verificacao: le a metadata via MP com cache curto em memoria
+# (REPORT_CODE_CACHE_TTL) para nao chamar o MP a cada tentativa.
+# Codigo ERRADO e negado sempre. Grace ate 2026-12-17T23:59:59-03
+# (REPORT_TOKEN_REQUIRED_AFTER troca a data): quem pagou antes nao
+# tem codigo guardado, entao ate la pedido SEM codigo ainda abre.
+# Pagamento antigo sem metadata + codigo qualquer = codigo errado.
+# Se a leitura da metadata falhar (rede/MP fora), pedido COM codigo
+# e negado (fail-closed; cliente tenta de novo), sem codigo vale a
+# regra da grace.
+REPORT_TOKEN_HEADER = "X-Report-Token"
+REPORT_METADATA_KEY = "vrcred_report_code"
+REPORT_GRACE_DEFAULT = "2026-12-17T23:59:59-03:00"
+REPORT_CODE_CACHE_TTL = 300  # segundos
+_REPORT_CODE_CACHE = {}  # payment_id -> (codigo_ou_None, expira_epoch)
+_REPORT_CODE_CACHE_LOCK = threading.Lock()
+
+
+def new_report_code():
+    return secrets.token_urlsafe(32)
+
+
+def _report_grace_until():
+    """Fim da grace (epoch). Aceita timestamp Unix ou ISO 8601."""
+    raw = (os.environ.get("REPORT_TOKEN_REQUIRED_AFTER", "").strip()
+           or REPORT_GRACE_DEFAULT)
+    try:
+        return float(raw)
+    except ValueError:
+        pass
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _fetch_report_code_mp(payment_id):
+    """Codigo gravado na metadata do pagamento no MP (ou None).
+
+    Levanta excecao se a leitura falhar. Definida aqui, usa
+    mp_request/run_helper declarados mais abaixo (resolvidos em
+    tempo de chamada).
+    """
+    if os.environ.get("MERCADO_PAGO_ACCESS_TOKEN"):
+        data = mp_request("GET", "/v1/payments/" + str(payment_id))
+        metadata = data.get("metadata") or {}
+    else:
+        data = run_helper([GET_HELPER, str(payment_id)])
+        metadata = data.get("metadata") or {}
+    code = metadata.get(REPORT_METADATA_KEY)
+    return str(code) if code else None
+
+
+def expected_report_code(payment_id):
+    """Codigo esperado, com cache curto. Levanta se o MP falhar."""
+    now = time.time()
+    with _REPORT_CODE_CACHE_LOCK:
+        hit = _REPORT_CODE_CACHE.get(str(payment_id))
+        if hit and hit[1] > now:
+            return hit[0]
+    code = _fetch_report_code_mp(payment_id)
+    with _REPORT_CODE_CACHE_LOCK:
+        _REPORT_CODE_CACHE[str(payment_id)] = (
+            code, now + REPORT_CODE_CACHE_TTL)
+    return code
+
+
+def report_access_ok(payment_id, provided):
+    """(ok, motivo). Motivo so para log interno, nunca com o codigo."""
+    if provided:
+        try:
+            expected = expected_report_code(payment_id)
+        except Exception:
+            return False, "verificacao_indisponivel"
+        if expected and hmac.compare_digest(str(provided), expected):
+            return True, "codigo_ok"
+        return False, "codigo_errado"
+    grace = _report_grace_until()
+    if grace is not None and time.time() < grace:
+        return True, "graca_sem_codigo"
+    return False, "sem_codigo"
+
 
 # Pagina simples na raiz: abrir a URL do servidor no navegador nao pode
 # parecer erro. Isso aqui NAO e o site da VR CRED, e so o servidor Pix.
@@ -413,19 +531,22 @@ def mp_request(method, path, body=None):
         return json.loads(resp.read().decode())
 
 
-def create_pix(email):
+def create_pix(email, report_code=None):
     """Create a R$ 79,90 Pix payment.
 
     On Render/hosting: direct API call with MERCADO_PAGO_ACCESS_TOKEN.
     Locally (no env token): via the stored-credential helper.
     """
     if os.environ.get("MERCADO_PAGO_ACCESS_TOKEN"):
-        data = mp_request("POST", "/v1/payments", {
+        body = {
             "transaction_amount": 79.90,
             "description": DESCRIPTION,
             "payment_method_id": "pix",
             "payer": {"email": email},
-        })
+        }
+        if report_code:
+            body["metadata"] = {REPORT_METADATA_KEY: report_code}
+        data = mp_request("POST", "/v1/payments", body)
         poi = data.get("point_of_interaction", {}).get("transaction_data", {})
         return {
             "payment_id": str(data.get("id")),
@@ -435,7 +556,8 @@ def create_pix(email):
             "qr_code_base64": poi.get("qr_code_base64"),
             "ticket_url": poi.get("ticket_url"),
         }
-    data = run_helper([CREATE_HELPER, AMOUNT, DESCRIPTION, email])
+    data = run_helper([CREATE_HELPER, AMOUNT, DESCRIPTION, email,
+                       report_code or ""])
     payment_id = str(data.get("id"))
     # The create helper only reports whether a base64 QR image exists.
     # Fetch the full QR image with a live status lookup.
@@ -556,22 +678,43 @@ def build_real_report(payment_id):
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
-        # Never log request bodies or QR codes; only method + path.
-        sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+        # Never log request bodies, QR codes or query strings (a query
+        # could carry a secret); only method + path without "?".
+        msg = fmt % args
+        msg = re.sub(r"(\S+)\?[^\s\"]*", r"\1", msg)
+        sys.stderr.write("%s - %s\n" % (self.address_string(), msg))
 
     def _cors_headers(self):
         origin = self.headers.get("Origin", "")
         if _origin_allowed(origin):
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers",
+                         "Content-Type, " + REPORT_TOKEN_HEADER)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 
-    def _send_json(self, code, payload):
+    # Respostas com dado de cliente (relatorio, criacao do Pix):
+    # nunca guardar em cache, nunca embutir em outro site, sem vazar
+    # a URL de origem. O relatorio e JSON, mas o navegador nao deve
+    # trata-lo como pagina nem farejar outro tipo de conteudo.
+    SENSITIVE_HEADERS = {
+        "Cache-Control": "no-store, no-cache, must-revalidate, private",
+        "Pragma": "no-cache",
+        "Expires": "0",
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+        "Referrer-Policy": "no-referrer",
+    }
+
+    def _send_json(self, code, payload, sensitive=False):
         body = json.dumps(payload).encode()
         self.send_response(code)
         self._cors_headers()
         self.send_header("Content-Type", "application/json")
+        if sensitive:
+            for name, value in self.SENSITIVE_HEADERS.items():
+                self.send_header(name, value)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -618,8 +761,31 @@ class Handler(BaseHTTPRequestHandler):
             return
         m = re.fullmatch(r"/api/report/(\d+)", path)
         if m:
-            code, payload = build_real_report(m.group(1))
-            self._send_json(code, payload)
+            payment_id = m.group(1)
+            limited, retry = _rate_limited("GET", "/api/report",
+                                           _client_ip(self))
+            if limited:
+                self._send_rate_limited(retry)
+                return
+            # Link assinado: confere o codigo ANTES de qualquer dado
+            # (nem confirma se o pagamento existe para quem nao tem o
+            # codigo). O codigo nunca vai para o log.
+            ok, motivo = report_access_ok(
+                payment_id, self.headers.get(REPORT_TOKEN_HEADER, ""))
+            if not ok:
+                sys.stderr.write("report negado payment_id=%s motivo=%s\n"
+                                 % (payment_id, motivo))
+                self._send_json(403, {
+                    "error": "acesso_negado",
+                    "detail": "Este relatório só abre pelo aparelho "
+                              "onde a consulta foi feita. Se você pagou "
+                              "e não consegue abrir, fale com a gente "
+                              "no WhatsApp.",
+                    "whatsapp": saldo_status()["whatsapp"],
+                }, sensitive=True)
+                return
+            code, payload = build_real_report(payment_id)
+            self._send_json(code, payload, sensitive=True)
             return
         m = re.fullmatch(r"/api/pix/(\d+)", path)
         if m:
@@ -707,8 +873,9 @@ class Handler(BaseHTTPRequestHandler):
             })
             return
 
+        report_code = new_report_code()
         try:
-            payment = create_pix(email)
+            payment = create_pix(email, report_code)
         except Exception as exc:
             self._send_json(502, {"error": "failed to create Pix payment", "detail": str(exc)[:200]})
             return
@@ -719,6 +886,14 @@ class Handler(BaseHTTPRequestHandler):
                 "status": payment["status"],
             }
         saldo_reservar(payment["payment_id"], tipo)
+        # Link assinado (opcao 1): o codigo aleatorio ja foi gravado
+        # na metadata do pagamento no MP; vai junto da criacao do Pix
+        # e o site guarda no aparelho. Semeia o cache de verificacao.
+        # Nunca vai para o log.
+        payment["report_token"] = report_code
+        with _REPORT_CODE_CACHE_LOCK:
+            _REPORT_CODE_CACHE[str(payment["payment_id"])] = (
+                report_code, time.time() + REPORT_CODE_CACHE_TTL)
         # Log only id + status. Never log qr_code or the full payload.
         sys.stderr.write("pix created payment_id=%s status=%s\n"
                          % (payment["payment_id"], payment["status"]))
@@ -726,7 +901,7 @@ class Handler(BaseHTTPRequestHandler):
             stats_record("pix_gerado")
         except Exception:
             pass
-        self._send_json(200, payment)
+        self._send_json(200, payment, sensitive=True)
 
 
 if __name__ == "__main__":
