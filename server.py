@@ -104,6 +104,7 @@ ALLOWED_ORIGINS = [
     "https://vrcredacessoria.com.br",
     "https://www.vrcredacessoria.com.br",
     "https://ronaldysousars2023-stack.github.io",
+    "https://crescafacilmei.netlify.app",
 ]
 
 # Rate limiting (blindagem 2026-12-10): teto por IP, em memoria, por
@@ -117,6 +118,8 @@ ALLOWED_ORIGINS = [
 # (primeiro da lista); sem ele, usa o IP da conexao.
 RATE_LIMITS = {
     ("POST", "/api/pix"): (30, 3600),     # 30 geracoes de Pix / hora / IP
+    ("POST", "/api/mei/pix"): (30, 3600), # idem, calculadora MEI R$ 9,90
+    ("GET", "/api/mei/pix"): (240, 3600), # polling de status do paywall
     ("POST", "/api/stats"): (120, 3600),  # 120 eventos / hora / IP
     ("GET", "/api/report"): (120, 3600),  # tentativas de relatorio / hora / IP
 }
@@ -593,6 +596,119 @@ def get_status(payment_id):
     }
 
 
+MEI_AMOUNT = 9.90
+MEI_DESCRIPTION = "VR CRED - Diagnostico MEI Sem Limites"
+MEI_METADATA_KEY = "vrcred_produto"
+MEI_METADATA_VALUE = "meisemlimites"
+
+
+def _mei_cliente_metadata(cliente):
+    """Sanitiza os dados do diagnostico p/ metadata do pagamento.
+
+    So o que o cliente informou no formulario (sem CPF/CNPJ); o monitor
+    de vendas le daqui para gerar o PDF do cliente apos o pagamento.
+    Valores curtos e sem caracteres de controle.
+    """
+    if not isinstance(cliente, dict):
+        return {}
+    out = {}
+    for campo in ("nome", "atividade", "cidade", "uf", "tipo_cliente",
+                  "ja_mei"):
+        valor = re.sub(r"[\x00-\x1f<>]", "",
+                       str(cliente.get(campo) or "")).strip()[:80]
+        if valor:
+            out["mei_" + campo] = valor
+    for campo in ("faturamento", "despesas", "retirada"):
+        try:
+            numero = float(cliente.get(campo))
+        except (TypeError, ValueError):
+            continue
+        if 0 <= numero <= 10000000:
+            out["mei_" + campo] = round(numero, 2)
+    return out
+
+
+def create_mei_pix(email, cliente=None):
+    """Pix R$ 9,90 da calculadora MEI (paywall antes do resultado).
+
+    Mesma infra do Pix da consulta: token so no servidor (Render) ou
+    conector local. Sem CPF/CNPJ: so e-mail opcional do pagador.
+    Metadata marca o produto para o status nao liberar com pagamento
+    de outro produto/valor e guarda os dados do diagnostico para o
+    PDF pos-pagamento.
+    """
+    if os.environ.get("MERCADO_PAGO_ACCESS_TOKEN"):
+        metadata = {MEI_METADATA_KEY: MEI_METADATA_VALUE}
+        metadata.update(_mei_cliente_metadata(cliente))
+        body = {
+            "transaction_amount": MEI_AMOUNT,
+            "description": MEI_DESCRIPTION,
+            "payment_method_id": "pix",
+            "payer": {"email": email},
+            "metadata": metadata,
+        }
+        data = mp_request("POST", "/v1/payments", body)
+        poi = data.get("point_of_interaction", {}).get("transaction_data", {})
+        return {
+            "payment_id": str(data.get("id")),
+            "status": data.get("status"),
+            "status_detail": data.get("status_detail"),
+            "amount": MEI_AMOUNT,
+            "qr_code": poi.get("qr_code"),
+            "qr_code_base64": poi.get("qr_code_base64"),
+            "ticket_url": poi.get("ticket_url"),
+        }
+    data = run_helper([CREATE_HELPER, "9.90", MEI_DESCRIPTION, email, ""])
+    payment_id = str(data.get("id"))
+    qr_code_base64 = None
+    try:
+        full = run_helper([GET_HELPER, payment_id])
+        qr_code_base64 = full.get("qr_code_base64")
+    except Exception:
+        qr_code_base64 = None
+    return {
+        "payment_id": payment_id,
+        "status": data.get("status"),
+        "status_detail": data.get("status_detail"),
+        "amount": MEI_AMOUNT,
+        "qr_code": data.get("qr_code"),
+        "qr_code_base64": qr_code_base64,
+        "ticket_url": data.get("ticket_url"),
+    }
+
+
+def mei_pix_status(payment_id):
+    """Status ao vivo + trava: so 'approved' de R$ 9,90 deste produto
+    libera o resultado (approved de outro valor/descricao nao vale)."""
+    if os.environ.get("MERCADO_PAGO_ACCESS_TOKEN"):
+        data = mp_request("GET", "/v1/payments/" + str(payment_id))
+        amount = data.get("transaction_amount")
+        description = data.get("description")
+        metadata = data.get("metadata") or {}
+        status = data.get("status")
+        detail = data.get("status_detail")
+    else:
+        data = run_helper([GET_HELPER, payment_id])
+        amount = data.get("transaction_amount")
+        description = data.get("description")
+        metadata = data.get("metadata") or {}
+        status = data.get("status")
+        detail = data.get("status_detail")
+    produto_ok = (
+        metadata.get(MEI_METADATA_KEY) == MEI_METADATA_VALUE
+        or description == MEI_DESCRIPTION
+    )
+    valor_ok = amount is not None and abs(float(amount) - MEI_AMOUNT) < 0.005
+    liberado = status == "approved" and produto_ok and valor_ok
+    return {
+        "payment_id": str(payment_id),
+        "status": status,
+        "status_detail": detail,
+        "amount": amount,
+        "liberado": liberado,
+    }
+
+
 def build_real_report(payment_id):
     """GET /api/report/<payment_id> -> (http_code, payload).
 
@@ -787,6 +903,24 @@ class Handler(BaseHTTPRequestHandler):
             code, payload = build_real_report(payment_id)
             self._send_json(code, payload, sensitive=True)
             return
+        m = re.fullmatch(r"/api/mei/pix/(\d+)", path)
+        if m:
+            payment_id = m.group(1)
+            limited, retry = _rate_limited("GET", "/api/mei/pix",
+                                           _client_ip(self))
+            if limited:
+                self._send_rate_limited(retry)
+                return
+            try:
+                status = mei_pix_status(payment_id)
+            except Exception as exc:
+                self._send_json(502, {"error": "status check failed", "detail": str(exc)[:200]})
+                return
+            sys.stderr.write("mei status payment_id=%s status=%s liberado=%s\n"
+                             % (payment_id, status.get("status"),
+                                status.get("liberado")))
+            self._send_json(200, status)
+            return
         m = re.fullmatch(r"/api/pix/(\d+)", path)
         if m:
             payment_id = m.group(1)
@@ -825,6 +959,38 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True})
             else:
                 self._send_json(400, {"error": "invalid event"})
+            return
+        if path == "/api/mei/pix":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = 0
+            raw = self.rfile.read(length) if length > 0 else b""
+            try:
+                body = json.loads(raw.decode() or "{}")
+            except (ValueError, UnicodeDecodeError):
+                self._send_json(400, {"error": "invalid JSON"})
+                return
+            limited, retry = _rate_limited("POST", "/api/mei/pix",
+                                           _client_ip(self))
+            if limited:
+                self._send_rate_limited(retry)
+                return
+            # Sem CPF/CNPJ: so e-mail opcional (validado se vier).
+            email = str(body.get("email") or "").strip()
+            if email and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+                self._send_json(400, {"error": "email invalido"})
+                return
+            if not email:
+                email = "cliente@meisemlimites.com.br"
+            try:
+                payment = create_mei_pix(email, body.get("cliente"))
+            except Exception as exc:
+                self._send_json(502, {"error": "failed to create Pix payment", "detail": str(exc)[:200]})
+                return
+            sys.stderr.write("mei pix created payment_id=%s status=%s\n"
+                             % (payment["payment_id"], payment["status"]))
+            self._send_json(200, payment, sensitive=True)
             return
         if path != "/api/pix":
             self._send_json(404, {"error": "not found"})
