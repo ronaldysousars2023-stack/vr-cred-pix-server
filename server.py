@@ -613,7 +613,7 @@ def _mei_cliente_metadata(cliente):
         return {}
     out = {}
     for campo in ("nome", "atividade", "cidade", "uf", "tipo_cliente",
-                  "ja_mei"):
+                  "ja_mei", "origem"):
         valor = re.sub(r"[\x00-\x1f<>]", "",
                        str(cliente.get(campo) or "")).strip()[:80]
         if valor:
