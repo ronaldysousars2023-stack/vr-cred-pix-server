@@ -597,6 +597,28 @@ def get_status(payment_id):
 
 
 MEI_AMOUNT = 9.90
+# Order bumps (preview, nao publicado): preco SEMPRE deste catalogo no
+# servidor; o navegador manda so os ids, nunca o total.
+MEI_BUMPS_CENTAVOS = {
+    "guia-das-calendario": 990,
+    "planilha-precificacao": 2990,
+}
+
+
+def _mei_bumps_validos(cliente):
+    bruto = cliente.get("bumps") if isinstance(cliente, dict) else None
+    if not isinstance(bruto, list):
+        return []
+    vistos = []
+    for item in bruto:
+        if item in MEI_BUMPS_CENTAVOS and item not in vistos:
+            vistos.append(item)
+    return vistos
+
+
+def _mei_total(cliente):
+    centavos = 990 + sum(MEI_BUMPS_CENTAVOS[b] for b in _mei_bumps_validos(cliente))
+    return centavos / 100.0
 MEI_DESCRIPTION = "VR CRED - Diagnostico MEI Sem Limites"
 MEI_METADATA_KEY = "vrcred_produto"
 MEI_METADATA_VALUE = "meisemlimites"
@@ -618,6 +640,10 @@ def _mei_cliente_metadata(cliente):
                        str(cliente.get(campo) or "")).strip()[:80]
         if valor:
             out["mei_" + campo] = valor
+    bumps = _mei_bumps_validos(cliente)
+    if bumps:
+        out["mei_bumps"] = ",".join(bumps)
+        out["mei_total"] = _mei_total(cliente)
     for campo in ("faturamento", "despesas", "retirada"):
         try:
             numero = float(cliente.get(campo))
@@ -637,11 +663,12 @@ def create_mei_pix(email, cliente=None):
     de outro produto/valor e guarda os dados do diagnostico para o
     PDF pos-pagamento.
     """
+    total = _mei_total(cliente)
     if os.environ.get("MERCADO_PAGO_ACCESS_TOKEN"):
         metadata = {MEI_METADATA_KEY: MEI_METADATA_VALUE}
         metadata.update(_mei_cliente_metadata(cliente))
         body = {
-            "transaction_amount": MEI_AMOUNT,
+            "transaction_amount": total,
             "description": MEI_DESCRIPTION,
             "payment_method_id": "pix",
             "payer": {"email": email},
@@ -653,12 +680,12 @@ def create_mei_pix(email, cliente=None):
             "payment_id": str(data.get("id")),
             "status": data.get("status"),
             "status_detail": data.get("status_detail"),
-            "amount": MEI_AMOUNT,
+            "amount": total,
             "qr_code": poi.get("qr_code"),
             "qr_code_base64": poi.get("qr_code_base64"),
             "ticket_url": poi.get("ticket_url"),
         }
-    data = run_helper([CREATE_HELPER, "9.90", MEI_DESCRIPTION, email, ""])
+    data = run_helper([CREATE_HELPER, "%.2f" % total, MEI_DESCRIPTION, email, ""])
     payment_id = str(data.get("id"))
     qr_code_base64 = None
     try:
@@ -670,7 +697,7 @@ def create_mei_pix(email, cliente=None):
         "payment_id": payment_id,
         "status": data.get("status"),
         "status_detail": data.get("status_detail"),
-        "amount": MEI_AMOUNT,
+        "amount": total,
         "qr_code": data.get("qr_code"),
         "qr_code_base64": qr_code_base64,
         "ticket_url": data.get("ticket_url"),
@@ -698,7 +725,10 @@ def mei_pix_status(payment_id):
         metadata.get(MEI_METADATA_KEY) == MEI_METADATA_VALUE
         or description == MEI_DESCRIPTION
     )
-    valor_ok = amount is not None and abs(float(amount) - MEI_AMOUNT) < 0.005
+    bumps_meta = [b for b in str(metadata.get("mei_bumps") or "").split(",")
+                  if b in MEI_BUMPS_CENTAVOS]
+    esperado = (990 + sum(MEI_BUMPS_CENTAVOS[b] for b in bumps_meta)) / 100.0
+    valor_ok = amount is not None and abs(float(amount) - esperado) < 0.005
     liberado = status == "approved" and produto_ok and valor_ok
     return {
         "payment_id": str(payment_id),
